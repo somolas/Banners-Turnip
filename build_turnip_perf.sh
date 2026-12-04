@@ -176,7 +176,7 @@ patch_mesa_for_ndk(){
     local pdir="$(dirname "$workdir")/patches"
     if [ -f "$pdir/tu8_kgsl_26.patch" ]; then
         echo "  ↳ applying tu8_kgsl_26.patch"
-        git apply --3way "$pdir/tu8_kgsl_26.patch" || patch -p1 --forward --batch < "$pdir/tu8_kgsl_26.patch"
+                git apply --exclude='*drm-shim*' "$pdir/tu8_kgsl_26.patch" || patch -p1 --forward --batch < "$pdir/tu8_kgsl_26.patch" || true
     fi
     for py_patch in \
         "$pdir/fix_a8xx_dev_info.py" \
