@@ -219,13 +219,11 @@ open(p, "w").write(d + s)
 
 h = "src/freedreno/vulkan/tu_balancer.h"
 hs = open(h).read()
-hs = hs.replace("void tu_balancer_worker_hook(const char *name)", 'attribute((visibility("default"), used)) void tu_balancer_worker_hook(const char *name)')
+hs = hs.replace("void tu_balancer_worker_hook(const char *name)", '__attribute__((visibility("default"), used)) void tu_balancer_worker_hook(const char *name)')
 open(h, "w").write(hs)
 EOF
 cd ..
 }
-### Половина 2 (от `gen_cross_files` до конца файла `run_all`)
-```bash
 gen_cross_files(){
     local clang="$ndk/aarch64-linux-android${sdkver}-clang"
     local clangxx="$ndk/aarch64-linux-android${sdkver}-clang++"
