@@ -468,7 +468,6 @@ run_all(){
 
     echo -e "${cyan}>>> Активные CPU-фичи в компиляторе:${nocolor}"
     "$ndk/aarch64-linux-android${sdkver}-clang" $CPU_FLAGS -dM -E - </dev/null \
-
         | grep -E '__ARM_FEATURE_(FP16|DOTPROD|MATMUL_INT8|BF16)|__ARM_ARCH' | sort || true
 
     gen_cross_files
