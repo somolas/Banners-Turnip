@@ -1,15 +1,14 @@
 #!/bin/bash
 # =============================================================================
 #  build-turnip-perf.sh — Turnip / Mesa Vulkan builder
-#  Target: Lenovo Legion Y700 Gen 3 (TB321FU)
-#  SoC: Snapdragon 8 Gen 3 (SM8650-AB) | CPU: Cortex-X4 (ARMv9.2) | GPU: Adreno 750
+#  Target: Lenovo Legion Y700 Gen 3 (TB321FU) & Gen 4 (TB322FC)
+#  SoC: Snapdragon 8 Gen 3 (SM8650) & 8 Elite (SM8750) | GPU: Adreno 750 / 830
 #
 #  Переменные окружения:
-#    MESA_REF=26.0|main        ветка/тег Mesa (нет такой — авто-фолбэк на main)
-#                              main — свежайшие фиксы (нужно для проверки на 8 Gen 5 / Adreno 840)
+#    MESA_REF=main|mesa-26.0.0 ветка/тег Mesa (по умолчанию main для поддержки A830)
 #    SDK_VER=34                platform-sdk-version
 #    JOBS=8                    потоков (по умолчанию nproc)
-#    ENABLE_LTO=0              ThinLTO: 0 = выкл (стабильность), 1 = вкл (после проверки на вылеты)
+#    ENABLE_LTO=1              ThinLTO: 0 = выкл (стабильность), 1 = вкл
 #    BUILD_VERSION=2           packageVersion (по умолчанию — таймстамп сборки)
 #    SKIP_SOURCE_DOWNLOAD=1    пересборка без перекачки исходников
 # =============================================================================
@@ -19,8 +18,8 @@ green='\033[0;32m'; cyan='\033[0;36m'; yellow='\033[1;33m'; red='\033[0;31m'; no
 trap 'echo -e "${red}>>> СБОЙ: строка ${LINENO} — ${BASH_COMMAND}${nocolor}"' ERR
 
 # -------------------------------- конфиг ------------------------------------
-MESA_REPO="https://gitlab.freedesktop.org/mesa/mesa.git"
-MESA_REF="${MESA_REF:-mesa-26.0.0}"
+MESA_REPO="https://freedesktop.org"
+MESA_REF="${MESA_REF:-main}"
 SDK_VER="${SDK_VER:-34}"
 BUILD_VERSION="${BUILD_VERSION:-$(date +%Y%m%d%H%M)}"
 JOBS="${JOBS:-$(nproc)}"
@@ -31,14 +30,14 @@ workdir="$(pwd)/turnip_workdir"
 srcfolder="mesa"
 builddir="$workdir/build-android-aarch64"
 
-DEVICE_NAME="Lenovo Legion Y700 Gen 3 (TB321FU)"
-TARGET_SOC="Qualcomm Snapdragon 8 Gen 3 (SM8650-AB)"
-TARGET_CPU="cortex-x4"
-TARGET_CPU_TOPO="1x X4 + 5x A720 + 2x A520 (ARMv9.2)"
-TARGET_GPU="Adreno 750 (KGSL)"
+DEVICE_NAME="Lenovo Legion Y700 Gen 3 & Gen 4"
+TARGET_SOC="Qualcomm Snapdragon 8 Gen 3 & 8 Elite"
+TARGET_CPU="armv8.2-a"
+TARGET_CPU_TOPO="Gen3: 1+5+2 (cpu2-7) | Gen4: 6+2 (8-core)"
+TARGET_GPU="Adreno 750 / 830 (KGSL)"
 
 WARN_FLAGS="-Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
-CPU_FLAGS="-march=armv8.2-a+crypto+p16+dotprod+i8mm -mtune=cortex-x4"
+CPU_FLAGS="-march=armv8.2-a+crypto+fp16+dotprod+i8mm"
 ndk=""; sdkver="$SDK_VER"; githash=""
 
 android_from_api(){ case "$1" in 33) echo 13;; 34) echo 14;; 35) echo 15;; 36) echo 16;; *) echo "?";; esac; }
@@ -156,7 +155,7 @@ prepare_workdir(){
 
 patch_mesa_for_ndk(){
     cd "$srcfolder"
-    echo -e "${yellow}Applying NDK compat patches (идемпотентно)...${nocolor}"
+    echo -e "${yellow}Applying NDK & A8xx/Gen4 compat patches (идемпотентно)...${nocolor}"
     local f="include/android_stub/cutils/native_handle.h"
     if [ -f "$f" ] && grep -q 'typedef const native_handle_t\* buffer_handle_t;' "$f"; then
         sed -i 's/typedef const native_handle_t\* buffer_handle_t;/typedef void\* buffer_handle_t;/g' "$f"
@@ -172,7 +171,24 @@ patch_mesa_for_ndk(){
         sed -i -E 's/([a-z_]+)->handle->/((const native_handle_t *)\1->handle)->/g' "$f"
         echo "  ↳ vk_android.c: native_handle casts"
     fi
-        local tu_dev="src/freedreno/vulkan/tu_device.cc"
+
+    # --- Патчи Gen 4 (Adreno 830 / A8xx / Android 16 gralloc) ---
+    local pdir="$(dirname "$workdir")/patches"
+    if [ -f "$pdir/tu8_kgsl_26.patch" ]; then
+        echo "  ↳ applying tu8_kgsl_26.patch"
+        git apply --3way "$pdir/tu8_kgsl_26.patch" || patch -p1 --forward --batch < "$pdir/tu8_kgsl_26.patch"
+    fi
+    for py_patch in \
+        "$pdir/fix_a8xx_dev_info.py" \
+        "$pdir/apply_a8xx_gpus.py" \
+        "$pdir/tune_a830.py"; do
+        if [ -f "$py_patch" ]; then
+            echo "  ↳ running $(basename "$py_patch")"
+            python3 "$py_patch"
+        fi
+    done
+
+    local tu_dev="src/freedreno/vulkan/tu_device.cc"
     if [ -f "$tu_dev" ] && ! grep -q "inject_custom_dxvk_conf" "$tu_dev"; then
         cat << 'EOF' >> "$tu_dev"
 
@@ -188,10 +204,12 @@ __attribute__((constructor)) static void inject_custom_dxvk_conf(void) {
 EOF
         echo "  ↳ tu_device.cc: injected auto-lookup for dxvk.conf"
     fi
-           local balancer_py="$(dirname "$workdir")/patches/common/2.y700_gen3_balancer.py"
-    echo -e "${yellow}Applying Turnip Unleashed V7 Balancer ($balancer_py)...${nocolor}"
+
+    local balancer_py="$(dirname "$workdir")/patches/common/2.y700_gen3_balancer.py"
+    echo -e "${yellow}Applying Turnip Unleashed V8 Balancer ($balancer_py)...${nocolor}"
     python3 "$balancer_py" . --no-backup --diff || { rc=$?; [ $rc -eq 2 ] || exit $rc; }
-        python3 - << 'EOF'
+
+    python3 - << 'EOF'
 import re
 p = "src/util/u_queue.c"
 s = open(p).read()
@@ -201,13 +219,15 @@ open(p, "w").write(d + s)
 
 h = "src/freedreno/vulkan/tu_balancer.h"
 hs = open(h).read()
-hs = hs.replace("void tu_balancer_worker_hook(const char *name)", '__attribute__((visibility("default"), used)) void tu_balancer_worker_hook(const char *name)')
+hs = hs.replace("void tu_balancer_worker_hook(const char *name)", 'attribute((visibility("default"), used)) void tu_balancer_worker_hook(const char *name)')
 open(h, "w").write(hs)
 EOF
-
-    cd ..
+cd ..
 }
+---
 
+### Половина 2 (от `gen_cross_files` до конца файла `run_all`)
+```bash
 gen_cross_files(){
     local clang="$ndk/aarch64-linux-android${sdkver}-clang"
     local clangxx="$ndk/aarch64-linux-android${sdkver}-clang++"
@@ -410,8 +430,8 @@ verify_and_pack(){
         cat <<EOF > meta.json
 {
   "schemaVersion": 1,
-  "name": "Turnip ${MESA_REF} Y700G3 [SD8G3] ${githash}",
-  "description": "Legion Y700 Gen3 | SD 8 Gen 3 (cortex-x4) | Adreno 750 KGSL | Mesa ${MESA_REF} | LTO:${ENABLE_LTO}",
+  "name": "Turnip ${MESA_REF} Y700 G3+G4 [SD8G3/8Elite] ${githash}",
+  "description": "Legion Y700 Gen3 (SD8G3, cpu2-7) & Gen4 (8 Elite, 8-core) | Adreno 750/830 KGSL | Mesa ${MESA_REF} | LTO:${ENABLE_LTO}",
   "author": "Custom",
   "packageVersion": "${BUILD_VERSION}",
   "vendor": "Mesa",
@@ -452,6 +472,7 @@ run_all(){
 
     echo -e "${cyan}>>> Активные CPU-фичи в компиляторе:${nocolor}"
     "$ndk/aarch64-linux-android${sdkver}-clang" $CPU_FLAGS -dM -E - </dev/null \
+
         | grep -E '__ARM_FEATURE_(FP16|DOTPROD|MATMUL_INT8|BF16)|__ARM_ARCH' | sort || true
 
     gen_cross_files
