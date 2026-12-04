@@ -2,21 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 y700_gen3_balancer.py — патчер Mesa/Turnip (freedreno) для Lenovo Y700 Gen 3
-(SM8650) и совместимых Snapdragon SoC.
-
-Шаги:
-  1. Генерирует src/freedreno/vulkan/tu_balancer.h (Unleashed V7):
-       - автораскладка кластеров CPU по cpufreq (не требует правок под SoC);
-       - UNLEASHED / GUARD (перегрев) / CALM (низкая нагрузка);
-       - uclamp min+max, nice, EMA термалки, антифлап, бонус на зарядке;
-       - весь конфиг через env, есть kill-switch.
-  2. tu_device.cc   — tu_balancer_init() в tu_CreateDevice + экспорт hook'а.
-  3. tu_knl_kgsl.cc — хук сабмита (fallback: tu_queue.cc).
-  4. tu_shader.cc   — изоляция потоков-трансляторов (dxvk/vkd3d/shader).
-  5. src/util/u_queue.c — weak-хук воркеров компиляции.
-
-Коды выхода: 0 — успех; 1 — критическая ошибка; 2 — есть предупреждения;
-3 — self-test провален.
+(SM8650, 1+5+2 -> cpu2-7) и Lenovo Legion Tab Gen 4 (SM8750 / 8 Elite, 6+2 -> cpu0-7).
 """
 
 import argparse
@@ -35,7 +21,7 @@ from dataclasses import dataclass
 BACKUP_SUFFIX = ".tubak"
 TMP_SUFFIX    = ".tutmp"
 INCLUDE_MARK  = '#include "tu_balancer.h"'
-ABI           = 7
+ABI           = 8
 
 REL_HEADER = "src/freedreno/vulkan/tu_balancer.h"
 REL_DEVICE = "src/freedreno/vulkan/tu_device.cc"
@@ -46,10 +32,7 @@ REL_UQUEUE = "src/util/u_queue.c"
 
 TARGET_FILES = (REL_HEADER, REL_DEVICE, REL_KGSL, REL_QUEUE, REL_SHADER, REL_UQUEUE)
 
-# ------------------------------------------------------------- фрагменты ----
-
 DEVICE_INIT = "\n   tu_balancer_init();\n"
-
 GLOBAL_DEF = "tu_balancer_state_t g_tu_balancer = {};"
 
 HOOK_DEF = (
@@ -88,44 +71,10 @@ UQUEUE_CALL = (
     "{i}#endif\n"
 )
 
-# ---------------------------------------------------------------- header ----
-
 HEADER_CODE = r"""#ifndef TU_BALANCER_H
 #define TU_BALANCER_H
 
-/*
- * Turnip Unleashed V7 — CPU/термал-балансер для Turnip (Android/KGSL).
- * Сделан под Lenovo Y700 Gen 3 (SM8650), но раскладка ядер определяется
- * автоматически по cpufreq, так что работает и на других Snapdragon.
- *
- * Состояния:
- *   UNLEASHED — полный разгон рендера (uclamp.min = uclamp.max = 1024)
- *   GUARD     — перегрев: урезаем uclamp.max и приоритет, антифлап-удержание
- *   CALM      — низкая активность (меню/лаунчер): экономим батарею
- *
- * Переменные окружения:
- *   TU_BALANCER_DISABLE=1   — полностью выключить балансер (kill-switch)
- *   TU_BALANCER_LOG=1       — отладочный лог (logcat: TurnipUnleashed)
- *   TU_THERMAL_CEILING=81   — порог GUARD, °C
- *   TU_THERMAL_HYST=4       — гистерезис выхода из GUARD, °C
- *   TU_THERMAL_HOLD_MS=5000 — минимальное время в GUARD (антифлап)
- *   TU_THERMAL_ZONE=N       — форс thermal_zone N (иначе автопоиск gpuss/hwmon)
- *   TU_CHARGE_BOOST=1       — на зарядке поднять порог на +2°C
- *   TU_CALM_RATE=60         — порог CALM, сабмитов/с (0 = выключить)
- *   TU_CPU_FLOOR=2          — нижняя граница CPU для env/статических масок
- *   TU_CPU_CEIL=7           — верхняя граница CPU для env/статических масок
- *   TU_RENDER_CORES=4-5     — маска рендера ("4-5", "2,3", "6")
- *   TU_SHADER_CORES=2-3     — маска компиляции шейдеров
- *   TU_WORKER_CORES=2-3     — маска прочих util_queue-воркеров
- *
- * Маски из env и статические фоллбэки клампятся в [TU_CPU_FLOOR..TU_CPU_CEIL]
- * и пересекаются с affinity процесса. Автораскладка по топологии их не клампит.
- *
- * ВАЖНО: заголовок подключается только из C++ TU (.cc): используются
- * thread_local и static-локалы inline-функций.
- */
-
-#define TU_BALANCER_ABI 7
+#define TU_BALANCER_ABI 8
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -151,7 +100,6 @@ HEADER_CODE = r"""#ifndef TU_BALANCER_H
 #define TU_LOGI(...) fprintf(stderr, "[TurnipUnleashed] " __VA_ARGS__)
 #endif
 
-/* --- uapi: sched_setattr (фоллбэки для старых sysroot) --- */
 #ifndef SCHED_FLAG_RESET_ON_FORK
 #define SCHED_FLAG_RESET_ON_FORK  0x01
 #endif
@@ -180,7 +128,6 @@ typedef enum {
     TU_MAX_CALM      = 2
 } tu_max_state_t;
 
-/* ABI ядра: struct sched_attr (uapi/linux/sched/types.h) */
 struct tu_sched_attr {
     uint32_t size;
     uint32_t sched_policy;
@@ -194,16 +141,13 @@ struct tu_sched_attr {
     uint32_t sched_util_max;
 };
 
-/*
- * Горячие поля (state/epoch/rate/temp) — в первой кэш-линии (align 64).
- * state/epoch/submit_rate/soc_temp_c — только через __atomic_*.
- */
 typedef struct __attribute__((aligned(64))) {
     int       state;
     uint32_t  epoch;
-    uint32_t  submit_rate;   /* сабмитов/с, EMA */
-    int       soc_temp_c;    /* EMA, °C; <0 — нет данных */
-    int       thermal_zone;  /* -1 = не определена */
+    uint32_t  submit_rate;
+    int       soc_temp_c;
+    int       thermal_zone;
+    int       topo_mode;
 
     bool      ready;
     bool      debug_log;
@@ -243,13 +187,12 @@ static inline int64_t tu_ms_to_ns(int ms)
 
 static inline int tu_cpu_clamp(int cpu)
 {
-    int lo = tu_env_int("TU_CPU_FLOOR", 2);
+    int lo = tu_env_int("TU_CPU_FLOOR", 0);
     int hi = tu_env_int("TU_CPU_CEIL", 7);
     if (lo > hi) { int t = lo; lo = hi; hi = t; }
     return cpu < lo ? lo : (cpu > hi ? hi : cpu);
 }
 
-/* Список CPU ("4-5", "2,3", "6") -> cpu_set_t, кламп в [FLOOR..CEIL] */
 static inline bool tu_parse_cpu_set(const char *spec, cpu_set_t *out)
 {
     CPU_ZERO(out);
@@ -303,19 +246,18 @@ static inline void tu_mask_and_allowed(cpu_set_t *m)
 static inline void tu_apply_cpu_mask(const cpu_set_t *mask)
 {
     if (CPU_COUNT(mask) == 0)
-        return;                       /* пустая маска — не пиним (иначе EINVAL) */
+        return;
     cpu_set_t cur;
     if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_EQUAL(mask, &cur))
         return;
     sched_setaffinity(0, sizeof(cpu_set_t), mask);
 }
 
-/* nice + uclamp (uclamp требует CAP_SYS_NICE; иначе фоллбэк на setpriority) */
 static inline void tu_boost_thread(int nice_val, uint32_t uclamp_min,
                                    uint32_t uclamp_max)
 {
 #ifdef SYS_sched_setattr
-    static int setattr_ok = 1;   /* 0 = ядро отказало — syscall не дёргаем */
+    static int setattr_ok = 1;
     if (__atomic_load_n(&setattr_ok, __ATOMIC_RELAXED)) {
         struct tu_sched_attr attr;
         memset(&attr, 0, sizeof(attr));
@@ -333,8 +275,7 @@ static inline void tu_boost_thread(int nice_val, uint32_t uclamp_min,
 #endif
     setpriority(PRIO_PROCESS, 0, nice_val);
 }
-
-/* --- автораскладка кластеров по cpufreq --- */
+/* --- автораскладка кластеров по cpufreq (Gen 3 и Gen 4) --- */
 
 struct tu_cpu_info { int cpu; int khz; };
 
@@ -366,7 +307,6 @@ static inline void tu_sort_freq_desc(struct tu_cpu_info *a, int n)
     }
 }
 
-/* Конец кластера, начиная с start (частоты внутри кластера различаются <5%) */
 static inline int tu_cluster_end(const struct tu_cpu_info *a, int n, int start)
 {
     if (start >= n || a[start].khz <= 0)
@@ -392,13 +332,8 @@ static inline bool tu_mask_from_range(cpu_set_t *m, const struct tu_cpu_info *a,
     return CPU_COUNT(m) > 0;
 }
 
-/*
- * Топология -> маски. Самый частотный кластер оставляем игре, рендер —
- * следующий, шейдеры — ещё ниже, worker — самый тихий. false = нет cpufreq
- * или меньше 4 ядер: вызывающий возьмёт статические фоллбэки.
- */
 static inline bool tu_auto_masks(cpu_set_t *render, cpu_set_t *shader,
-                                 cpu_set_t *worker)
+                                 cpu_set_t *worker, int *topo_out)
 {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 4)
@@ -421,16 +356,40 @@ static inline bool tu_auto_masks(cpu_set_t *render, cpu_set_t *shader,
 
     tu_sort_freq_desc(cs, cnt);
 
-    const int g_end = tu_cluster_end(cs, cnt, 0);   /* игра — не трогаем */
+    const int g_end = tu_cluster_end(cs, cnt, 0);
     const int r_end = tu_cluster_end(cs, cnt, g_end);
-    const int s_end = tu_cluster_end(cs, cnt, r_end);
 
-    if (!tu_mask_from_range(render, cs, g_end, r_end, 4))
-        return false;
-    if (!tu_mask_from_range(shader, cs, r_end, s_end, 4))
-        tu_mask_from_range(shader, cs, r_end, cnt, 4);
-    if (!tu_mask_from_range(worker, cs, s_end, cnt, 3))
-        tu_mask_copy(worker, shader);
+    if (r_end == cnt && cnt >= 7) {
+        /* Gen 4 (2 кластера: 2 Prime + 6 Perf): оба Prime (cpu6-7) -> render */
+        int r_stop = (g_end >= 2) ? 2 : 1;
+        int s_stop = r_stop + 2;
+        if (s_stop > cnt) s_stop = cnt;
+
+        tu_mask_from_range(render, cs, 0, r_stop, 2);
+        if (!tu_mask_from_range(shader, cs, r_stop, s_stop, 2))
+            tu_mask_copy(shader, render);
+        if (!tu_mask_from_range(worker, cs, cnt - 2, cnt, 2))
+            tu_mask_copy(worker, shader);
+        if (topo_out) *topo_out = 4;
+    } else {
+        /* Gen 3 (3+ кластера: 1+5+2): строго cpu2-7, не трогая cpu0-1 */
+        struct tu_cpu_info hi_cs[CPU_SETSIZE];
+        int hi_cnt = 0;
+        for (int i = 0; i < cnt; i++) {
+            if (cs[i].cpu >= 2)
+                hi_cs[hi_cnt++] = cs[i];
+        }
+        if (hi_cnt >= 6) {
+            tu_mask_from_range(render, hi_cs, 0, 1, 1);          /* cpu7 */
+            tu_mask_from_range(shader, hi_cs, 1, 4, 3);          /* cpu4-6 */
+            tu_mask_from_range(worker, hi_cs, 4, hi_cnt, 2);     /* cpu2-3 */
+        } else {
+            tu_parse_cpu_set("7", render);
+            tu_parse_cpu_set("4-6", shader);
+            tu_parse_cpu_set("2-3", worker);
+        }
+        if (topo_out) *topo_out = 3;
+    }
 
     tu_mask_and_allowed(render);
     tu_mask_and_allowed(shader);
@@ -440,7 +399,23 @@ static inline bool tu_auto_masks(cpu_set_t *render, cpu_set_t *shader,
            CPU_COUNT(worker) > 0;
 }
 
-/* --- термальная телеметрия --- */
+static inline void tu_apply_static_fallback(cpu_set_t *render,
+                                            cpu_set_t *shader,
+                                            cpu_set_t *worker)
+{
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 8) {
+        /* Gen 4 (cpu6-7 Prime рендер, cpu4-5 шейдеры, cpu0-1 воркеры) */
+        tu_parse_cpu_set("6-7", render);
+        tu_parse_cpu_set("4-5", shader);
+        tu_parse_cpu_set("0-1", worker);
+    } else {
+        /* Gen 3 (строго cpu2-7) */
+        tu_parse_cpu_set("7", render);
+        tu_parse_cpu_set("4-6", shader);
+        tu_parse_cpu_set("2-3", worker);
+    }
+}
 
 static inline bool tu_stristr(const char *hay, const char *needle)
 {
@@ -456,7 +431,6 @@ static inline bool tu_stristr(const char *hay, const char *needle)
     return false;
 }
 
-/* Источник температуры: env -> thermal_zone (gpuss-*) -> hwmon (gpu) */
 static inline bool tu_pick_temp_path(char *out, size_t cap, int *zone_out)
 {
     int forced = tu_env_int("TU_THERMAL_ZONE", -1);
@@ -529,7 +503,6 @@ static inline bool tu_charging(void)
     return ch;
 }
 
-/* °C или -1, если телеметрия недоступна */
 static inline int tu_read_temp_c(void)
 {
     const char *path = g_tu_balancer.temp_path;
@@ -545,15 +518,11 @@ static inline int tu_read_temp_c(void)
         return -1;
     return milli / 1000;
 }
-
-/* --- состояние --- */
-
 static inline int tu_state(void)
 {
     return __atomic_load_n(&g_tu_balancer.state, __ATOMIC_RELAXED);
 }
 
-/* Переключение состояния: epoch++ (RELEASE), лог. true — если сменилось */
 static inline bool tu_set_state(int next, int64_t now_ns)
 {
     tu_balancer_state_t *b = &g_tu_balancer;
@@ -572,7 +541,6 @@ static inline bool tu_set_state(int next, int64_t now_ns)
     return true;
 }
 
-/* Профиль приоритета/маски рендера по состоянию */
 static inline void tu_apply_render_state(void)
 {
     tu_balancer_state_t *b = &g_tu_balancer;
@@ -580,11 +548,10 @@ static inline void tu_apply_render_state(void)
     switch (tu_state()) {
     case TU_MAX_UNLEASHED: tu_boost_thread(-8, 1024, 1024); break;
     case TU_MAX_GUARD:     tu_boost_thread(-4, 880, 700);   break;
-    default:               tu_boost_thread(0, 0, 512);      break; /* CALM */
+    default:               tu_boost_thread(0, 0, 512);      break;
     }
 }
 
-/* CALM/UNLEASHED по частоте сабмитов (GUARD не трогаем) */
 static inline void tu_decide_calm(int cur, int64_t now)
 {
     tu_balancer_state_t *b = &g_tu_balancer;
@@ -602,7 +569,6 @@ static inline void tu_decide_calm(int cur, int64_t now)
         tu_set_state(TU_MAX_UNLEASHED, now);
 }
 
-/* Раз в ~2с: термалка + решение о состоянии */
 static inline void tu_decide_state(int64_t now)
 {
     tu_balancer_state_t *b = &g_tu_balancer;
@@ -629,20 +595,17 @@ static inline void tu_decide_state(int64_t now)
         }
         if (cur == TU_MAX_GUARD) {
             if (ema <= ceil_c - b->hyst_c && now - b->guard_enter_ns > b->hold_ns)
-                ; /* выходим из GUARD: дальше решает нагрузка */
+                ;
             else
                 return;
         }
     } else if (cur == TU_MAX_GUARD) {
-        /* телеметрия отвалилась — не застревать в GUARD */
         tu_set_state(TU_MAX_UNLEASHED, now);
         return;
     }
 
     tu_decide_calm(tu_state(), now);
 }
-
-/* --- инициализация (ровно один раз, pthread_once) --- */
 
 static inline void tu_balancer_init_impl(void)
 {
@@ -657,14 +620,12 @@ static inline void tu_balancer_init_impl(void)
     b->charge_boost = tu_env_int("TU_CHARGE_BOOST", 0) > 0;
     b->hold_ns      = tu_ms_to_ns(tu_env_int("TU_THERMAL_HOLD_MS", 5000));
     b->thermal_zone = -1;
+    b->topo_mode    = 0;
 
     tu_pick_temp_path(b->temp_path, sizeof(b->temp_path), &b->thermal_zone);
 
-    /* маски: авто по топологии -> env-оверрайды -> пересечение с affinity */
-    if (!tu_auto_masks(&b->render_mask, &b->shader_mask, &b->worker_mask)) {
-        tu_parse_cpu_set("4-5", &b->render_mask);
-        tu_parse_cpu_set("2-3", &b->shader_mask);
-        tu_parse_cpu_set("2-3", &b->worker_mask);
+    if (!tu_auto_masks(&b->render_mask, &b->shader_mask, &b->worker_mask, &b->topo_mode)) {
+        tu_apply_static_fallback(&b->render_mask, &b->shader_mask, &b->worker_mask);
     }
     const char *spec;
     if ((spec = getenv("TU_RENDER_CORES")) && *spec)
@@ -676,9 +637,10 @@ static inline void tu_balancer_init_impl(void)
     tu_mask_and_allowed(&b->render_mask);
     tu_mask_and_allowed(&b->shader_mask);
     tu_mask_and_allowed(&b->worker_mask);
-    if (CPU_COUNT(&b->render_mask) == 0) tu_parse_cpu_set("4-5", &b->render_mask);
-    if (CPU_COUNT(&b->shader_mask) == 0) tu_parse_cpu_set("2-3", &b->shader_mask);
-    if (CPU_COUNT(&b->worker_mask) == 0) tu_parse_cpu_set("2-3", &b->worker_mask);
+    if (CPU_COUNT(&b->render_mask) == 0 || CPU_COUNT(&b->shader_mask) == 0 ||
+        CPU_COUNT(&b->worker_mask) == 0) {
+        tu_apply_static_fallback(&b->render_mask, &b->shader_mask, &b->worker_mask);
+    }
 
     __atomic_store_n(&b->state, (int)TU_MAX_UNLEASHED, __ATOMIC_RELAXED);
     __atomic_store_n(&b->epoch, 1u, __ATOMIC_RELEASE);
@@ -687,8 +649,9 @@ static inline void tu_balancer_init_impl(void)
     b->ready = true;
 
     if (b->debug_log)
-        TU_LOGI("Unleashed V7: render=%d cpu, shader=%d cpu, worker=%d cpu; "
+        TU_LOGI("Unleashed V8 (topo=Gen%d): render=%d cpu, shader=%d cpu, worker=%d cpu; "
                 "temp=%s; ceiling=%dC%s",
+                b->topo_mode,
                 CPU_COUNT(&b->render_mask), CPU_COUNT(&b->shader_mask),
                 CPU_COUNT(&b->worker_mask),
                 b->temp_path[0] ? b->temp_path : "off",
@@ -701,8 +664,6 @@ static inline void tu_balancer_init(void)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, tu_balancer_init_impl);
 }
-
-/* --- сабмит рендера (kgsl_queue_submit, family==0) --- */
 
 static inline void tu_balancer_tick_render(void)
 {
@@ -721,7 +682,6 @@ static inline void tu_balancer_tick_render(void)
     const int64_t now = tu_now_ns();
     tick++;
 
-    /* частота сабмитов: окно 1с + EMA (3:1) */
     win_submits++;
     if (win_start == 0)
         win_start = now;
@@ -737,13 +697,11 @@ static inline void tu_balancer_tick_render(void)
         win_start = now;
     }
 
-    /* телеметрия/состояние: каждые 128 сабмитов, не чаще 2с */
     if ((tick & 127u) == 0 && now - last_thermal > 2000000000LL) {
         last_thermal = now;
         tu_decide_state(now);
     }
 
-    /* аффинность/приоритет: при смене состояния или раз в 64 сабмита */
     const uint32_t cur_epoch =
         __atomic_load_n(&b->epoch, __ATOMIC_ACQUIRE);
     const int cur_state = tu_state();
@@ -754,8 +712,6 @@ static inline void tu_balancer_tick_render(void)
         last_epoch  = cur_epoch;
     }
 }
-
-/* --- воркеры u_queue --- */
 
 static inline void tu_balancer_sync_worker(const char *queue_name)
 {
@@ -782,15 +738,13 @@ static inline void tu_balancer_sync_worker(const char *queue_name)
         switch (tu_state()) {
         case TU_MAX_UNLEASHED: tu_boost_thread(-4, 900, 1024); break;
         case TU_MAX_GUARD:     tu_boost_thread(2, 0, 600);     break;
-        default:               tu_boost_thread(2, 0, 500);     break; /* CALM */
+        default:               tu_boost_thread(2, 0, 500);     break;
         }
     } else {
         tu_apply_cpu_mask(&b->worker_mask);
         tu_boost_thread(0, 0, 1024);
     }
 }
-
-/* --- изоляция трансляторов DXVK/VKD3D (tu_CreateShaderModule) --- */
 
 static inline void tu_isolate_translator_threads(void)
 {
@@ -820,39 +774,30 @@ static inline void tu_isolate_translator_threads(void)
 
 #endif /* TU_BALANCER_H */
 """
-
 # ------------------------------------------------------------- утилиты ------
 
 _VERBOSE = False
 _QUIET = False
 
-
 def info(msg: str) -> None:
     if not _QUIET:
         print(f"[y700_balancer] {msg}")
-
 
 def dbg(msg: str) -> None:
     if _VERBOSE:
         print(f"[y700_balancer] · {msg}")
 
-
 def warn(msg: str) -> None:
     print(f"[y700_balancer] ВНИМАНИЕ: {msg}", file=sys.stderr)
 
-
 def err(msg: str) -> None:
     print(f"[y700_balancer] ОШИБКА: {msg}", file=sys.stderr)
-
 
 def die(msg: str, code: int = 1) -> None:
     err(msg)
     sys.exit(code)
 
-
 def find_fn_def(src: str, name: str):
-    """Первое ОПРЕДЕЛЕНИЕ `name` (прототипы пропускаются: у них до '{'
-    встречается ';'). Возвращает (match, индекс '{') или (None, -1)."""
     for m in re.finditer(r"\b" + re.escape(name) + r"\s*\(", src):
         depth = 0
         for i in range(m.end(), len(src)):
@@ -867,15 +812,12 @@ def find_fn_def(src: str, name: str):
                 break
     return None, -1
 
-
 def insert_before_first_include(src: str, block: str) -> str:
     m = re.search(r"^#include\b", src, re.M)
     pos = m.start() if m else 0
     return src[:pos] + block + src[pos:]
 
-
 def strip_c_code(text: str) -> str:
-    """Убирает комментарии и содержимое строковых/символьных литералов."""
     out = []
     i, n = 0, len(text)
     while i < n:
@@ -905,16 +847,11 @@ def strip_c_code(text: str) -> str:
             i += 1
     return "".join(out)
 
-
 def brace_delta(text: str):
     s = strip_c_code(text)
     return tuple(s.count(a) - s.count(b) for a, b in (("{", "}"), ("(", ")"), ("[", "]")))
 
-
 def verify_c_text(new_text: str, expect=(), orig_text=None):
-    """Проверки ДО записи: баланс скобок (сравнивается с оригиналом) и
-    наличие ожидаемых фрагментов. Вставки балансные, поэтому расхождение
-    с оригиналом означает, что патч сломал синтаксис."""
     problems = []
     d_new = brace_delta(new_text)
     if orig_text is not None:
@@ -927,7 +864,6 @@ def verify_c_text(new_text: str, expect=(), orig_text=None):
             problems.append(f"нет фрагмента {s!r}")
     return problems
 
-
 def find_mesa_root(explicit: str | None):
     if explicit:
         return pathlib.Path(explicit).resolve()
@@ -936,7 +872,6 @@ def find_mesa_root(explicit: str | None):
         if (d / "src" / "freedreno" / "vulkan").is_dir():
             return d
     return None
-
 
 def read_mesa_version(root: pathlib.Path):
     v = root / "VERSION"
@@ -948,20 +883,17 @@ def read_mesa_version(root: pathlib.Path):
             return None
     return None
 
-# ------------------------------------------------------------- патчер -------
-
 @dataclass
 class HookSpec:
     label: str
-    targets: list          # [(файл, (кандидаты функций...)), ...]
+    targets: list
     hook_code: str
-    expect: str            # фрагмент, который обязан появиться после патча
+    expect: str
     required: bool
-
 
 SUBMIT_TARGETS = [
     (REL_KGSL, ("kgsl_queue_submit",)),
-    (REL_QUEUE, ("tu_queue_submit",)),   # fallback, если в ревизии нет kgsl-файла
+    (REL_QUEUE, ("tu_queue_submit",)),
 ]
 
 SUBMIT_SPEC = HookSpec("kgsl-submit", SUBMIT_TARGETS, SUBMIT_HOOK,
@@ -969,8 +901,6 @@ SUBMIT_SPEC = HookSpec("kgsl-submit", SUBMIT_TARGETS, SUBMIT_HOOK,
 SHADER_SPEC = HookSpec("shader-isolate",
                        [(REL_SHADER, ("tu_CreateShaderModule", "tu_CreateShaderModules"))],
                        SHADER_HOOK, "tu_isolate_translator_threads();", False)
-
-
 class MesaPatcher:
     def __init__(self, root: pathlib.Path, dry_run=False, make_backup=True, diff=False):
         self.root = root
@@ -982,8 +912,6 @@ class MesaPatcher:
             "root": str(root), "mesa_version": None, "abi": ABI,
             "steps": [], "warnings": 0, "failures": 0,
         }
-
-    # ---- io ----
 
     def _read(self, rel: str):
         p = self.root / rel
@@ -1051,8 +979,6 @@ class MesaPatcher:
         self.report["steps"].append({"step": label, "status": "warn"})
         self.report["warnings"] += 1
         warn(msg)
-
-    # ---- шаги ----
 
     def step_header(self) -> None:
         src, p = self._read(REL_HEADER)
@@ -1147,12 +1073,9 @@ class MesaPatcher:
             self._soft_warn(label, "job.execute(...) не найден в u_queue.c — хук пропущен")
             return
 
-        # 1) вызов хука перед исполнением задачи (позиция ниже — вставляем первой)
         call = UQUEUE_CALL.format(i=je.group(1))
         new_src = src[: je.start()] + call + src[je.start():]
 
-        # 2) weak-декларация СТРОГО перед строкой определения функции:
-        #    вставка «перед именем» попадала внутрь сигнатуры и ломала C.
         line_start = src.rfind("\n", 0, m.start()) + 1
         new_src = new_src[:line_start] + UQUEUE_DECL + new_src[line_start:]
         self.origs[REL_UQUEUE] = src
@@ -1163,8 +1086,6 @@ class MesaPatcher:
             "note": "weak-хук воркеров компиляции шейдеров",
             "expect": ("__attribute__((weak)) void tu_balancer_worker_hook",
                        "if (tu_balancer_worker_hook)")})
-
-    # ---- откат ----
 
     def restore(self) -> None:
         n = 0
@@ -1181,7 +1102,6 @@ class MesaPatcher:
                 n += 1
         if n == 0:
             info("бэкапы *.tubak не найдены — откатывать нечего")
-
 # ------------------------------------------------------------ self-test -----
 
 FAKE_DEVICE = """#include <stdbool.h>
@@ -1230,11 +1150,7 @@ util_queue_thread_func(void *input)
 }
 """
 
-
 def run_self_test(verbose: bool) -> bool:
-    """Прогоняет весь патчер на синтетическом мини-дереве во временном каталоге.
-    Проверяет оба исторических бага (decl внутри сигнатуры; NameError на
-    повторном запуске) и идемпотентность."""
     global _VERBOSE
     _VERBOSE = verbose
     ok = True
@@ -1261,7 +1177,7 @@ def run_self_test(verbose: bool) -> bool:
         read = lambda rel: (root / rel).read_text(encoding="utf-8")
         checks = [
             ("header создан (ABI)", (root / REL_HEADER).is_file()
-             and "TU_BALANCER_ABI 7" in read(REL_HEADER)),
+             and "TU_BALANCER_ABI 8" in read(REL_HEADER)),
             ("device: include+init+hook", INCLUDE_MARK in read(REL_DEVICE)
              and "tu_balancer_init();" in read(REL_DEVICE)
              and "tu_balancer_worker_hook" in read(REL_DEVICE)),
@@ -1278,7 +1194,6 @@ def run_self_test(verbose: bool) -> bool:
             info(f"  [{'OK' if res else 'FAIL'}] {name}")
             ok = ok and res
 
-        # идемпотентность: второй прогон — только skipped, без исключений
         p2 = MesaPatcher(root, dry_run=False, make_backup=False, diff=False)
         try:
             p2.step_header()
@@ -1296,11 +1211,8 @@ def run_self_test(verbose: bool) -> bool:
     info("self-test: " + ("PASS" if ok else "FAIL"))
     return ok
 
-# ---------------------------------------------------------------- main ------
-
 GLYPH = {"applied": "+", "applied (dry-run)": "*", "skipped": "=",
          "warn": "!", "fail": "X"}
-
 
 def print_summary(report: dict) -> None:
     info("-" * 64)
@@ -1316,21 +1228,18 @@ def print_summary(report: dict) -> None:
          f"warnings={report['warnings']}, failures={report['failures']}, "
          f"elapsed={report.get('elapsed_s')}s")
 
-
 def main() -> None:
     global _VERBOSE, _QUIET
     ap = argparse.ArgumentParser(
-        description="Патчер Mesa/Turnip: CPU/термал-балансер Unleashed V7 (Y700 Gen 3)")
-    ap.add_argument("root", nargs="?", default=None,
-                    help="корень исходников Mesa (иначе авто-поиск вверх от cwd)")
-    ap.add_argument("--dry-run", action="store_true", help="не писать файлы")
-    ap.add_argument("--diff", action="store_true", help="показать unified diff")
-    ap.add_argument("--no-backup", action="store_true", help="без бэкапов *.tubak")
-    ap.add_argument("--restore", action="store_true", help="откат из бэкапов *.tubak")
-    ap.add_argument("--json", metavar="PATH", help="сохранить JSON-отчёт")
-    ap.add_argument("--build", metavar="BUILD_DIR", help="запустить ninja -C BUILD_DIR после патча")
-    ap.add_argument("--self-test", action="store_true",
-                    help="проверить патчер на синтетическом дереве (Mesa не нужна)")
+        description="Патчер Mesa/Turnip: CPU/термал-балансер Unleashed V8 (Y700 Gen 3 & Gen 4)")
+    ap.add_argument("root", nargs="?", default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--diff", action="store_true")
+    ap.add_argument("--no-backup", action="store_true")
+    ap.add_argument("--restore", action="store_true")
+    ap.add_argument("--json", metavar="PATH")
+    ap.add_argument("--build", metavar="BUILD_DIR")
+    ap.add_argument("--self-test", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true")
     args = ap.parse_args()
@@ -1341,8 +1250,7 @@ def main() -> None:
 
     root = find_mesa_root(args.root)
     if root is None or not (root / REL_DEVICE).is_file():
-        die("корень Mesa не найден (нет src/freedreno/vulkan/tu_device.cc); "
-            "укажите путь явно: y700_gen3_balancer.py /путь/к/mesa")
+        die("корень Mesa не найден")
 
     patcher = MesaPatcher(root, dry_run=args.dry_run,
                           make_backup=not args.no_backup, diff=args.diff)
@@ -1378,7 +1286,6 @@ def main() -> None:
         sys.exit(1)
     if patcher.report["warnings"]:
         sys.exit(2)
-
 
 if __name__ == "__main__":
     main()
