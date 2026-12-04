@@ -18,7 +18,7 @@ green='\033[0;32m'; cyan='\033[0;36m'; yellow='\033[1;33m'; red='\033[0;31m'; no
 trap 'echo -e "${red}>>> СБОЙ: строка ${LINENO} — ${BASH_COMMAND}${nocolor}"' ERR
 
 # -------------------------------- конфиг ------------------------------------
-MESA_REPO="https://freedesktop.org"
+MESA_REPO="https://gitlab.freedesktop.org/mesa/mesa.git"
 MESA_REF="${MESA_REF:-main}"
 SDK_VER="${SDK_VER:-34}"
 BUILD_VERSION="${BUILD_VERSION:-$(date +%Y%m%d%H%M)}"
