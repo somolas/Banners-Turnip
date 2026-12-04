@@ -36,7 +36,8 @@ DEVICE_INIT = "\n   tu_balancer_init();\n"
 GLOBAL_DEF = "tu_balancer_state_t g_tu_balancer = {};"
 
 HOOK_DEF = (
-    'extern "C" void tu_balancer_worker_hook(const char *queue_name)\n'
+    'extern "C" __attribute__((visibility("default"), used)) void tu_balancer_worker_hook(const char *queue_name);\n'
+    'extern "C" __attribute__((visibility("default"), used)) void tu_balancer_worker_hook(const char *queue_name)\n'
     "{\n"
     "   tu_balancer_sync_worker(queue_name);\n"
     "}\n"
