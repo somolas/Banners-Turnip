@@ -224,8 +224,6 @@ open(h, "w").write(hs)
 EOF
 cd ..
 }
----
-
 ### Половина 2 (от `gen_cross_files` до конца файла `run_all`)
 ```bash
 gen_cross_files(){
