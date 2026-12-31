@@ -32,12 +32,12 @@ builddir="$workdir/build-android-aarch64"
 
 DEVICE_NAME="Lenovo Legion Y700 Gen 3 & Gen 4"
 TARGET_SOC="Qualcomm Snapdragon 8 Gen 3 & 8 Elite"
-TARGET_CPU="armv8.2-a"
+TARGET_CPU="armv8-a"
 TARGET_CPU_TOPO="Gen3: 1+5+2 (cpu2-7) | Gen4: 6+2 (8-core)"
 TARGET_GPU="Adreno 750 / 830 (KGSL)"
 
 WARN_FLAGS="-Wno-error -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
-CPU_FLAGS="-march=armv8.2-a+crypto+fp16+dotprod+i8mm"
+CPU_FLAGS="-march=armv8-a+simd+fp -mtune=cortex-x4"
 ndk=""; sdkver="$SDK_VER"; githash=""
 
 android_from_api(){ case "$1" in 33) echo 13;; 34) echo 14;; 35) echo 15;; 36) echo 16;; *) echo "?";; esac; }
@@ -117,7 +117,7 @@ find_ndk(){
 pick_cpu_flags(){
     if ! echo 'int main(){return 0;}' | "$1" $CPU_FLAGS -x c -c - -o /dev/null 2>/dev/null; then
         echo -e "${yellow}>>> clang не знает ${CPU_FLAGS} — откат на armv8.2-a+crypto+fp16+dotprod+i8mm${nocolor}"
-        CPU_FLAGS="-march=armv8.2-a+crypto+fp16+dotprod+i8mm"
+        CPU_FLAGS="-march=armv8-a+simd+fp"
     fi
 }
 
@@ -174,6 +174,14 @@ patch_mesa_for_ndk(){
 
     # --- Патчи Gen 4 (Adreno 830 / A8xx / Android 16 gralloc) ---
     local pdir="$(dirname "$workdir")/patches"
+        local repo_root="$(dirname "$workdir")"
+    [ -f "$pdir/common/apply_common.sh" ] && bash "$pdir/common/apply_common.sh" || true
+    [ -f "$pdir/a710-720.py" ] && python3 "$pdir/a710-720.py" || true
+    [ -f "$repo_root/tu_gen8.patch" ] && git apply --ignore-whitespace "$repo_root/tu_gen8.patch" || true
+    for wn in "$pdir"/a8xx-winnative/*.patch; do [ -f "$wn" ] && git apply --ignore-whitespace "$wn" || true; done
+    [ -f "$pdir/a8xx_no_double_threadsize.py" ] && python3 "$pdir/a8xx_no_double_threadsize.py" || true
+    [ -f "$pdir/one/one_gpu_gates.py" ] && python3 "$pdir/one/one_gpu_gates.py" || true
+    [ -f "$pdir/one/one_fixes.py" ] && python3 "$pdir/one/one_fixes.py" || true
     if [ -f "$pdir/tu8_kgsl_26.patch" ]; then
         echo "  ↳ applying tu8_kgsl_26.patch"
                 git apply --exclude='*drm-shim*' "$pdir/tu8_kgsl_26.patch" || patch -p1 --forward --batch < "$pdir/tu8_kgsl_26.patch" || true
@@ -438,7 +446,7 @@ verify_and_pack(){
 EOF
         python3 -m json.tool meta.json > /dev/null
         rm -f "$workdir/$outzip"
-        zip -q -X "$workdir/$outzip" libvulkan_freedreno.so meta.json
+        zip -0 -q -X "$workdir/$outzip" libvulkan_freedreno.so meta.json
     )
 
     echo -e "${green}>>> Готово: ${workdir}/${outzip}${nocolor}"
